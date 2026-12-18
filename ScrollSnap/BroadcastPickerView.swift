@@ -1,16 +1,37 @@
 import SwiftUI
 import ReplayKit
 
-/// 封装 iOS 原生录屏广播选择器，点击直接拉起 ScrollSnap 滚动长截图扩展
-struct BroadcastPickerView: UIViewRepresentable {
-    let preferredExtension: String
+/// 封装 iOS 原生录屏广播选择器：让点击热区铺满整个按钮，避免原生小图标热区漏点
+final class FullAreaBroadcastPickerView: UIView {
+    let picker = RPSystemBroadcastPickerView(frame: .zero)
 
-    func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
-        let picker = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 64, height: 64))
-        picker.preferredExtension = preferredExtension
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
         picker.showsMicrophoneButton = false
+        picker.backgroundColor = .clear
+        addSubview(picker)
+        hidePickerDefaultImage()
+    }
 
-        // 隐藏原生粗糙小图标，由外层 SwiftUI 按钮统一样式，保留点击透传
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        picker.frame = bounds
+        for subview in picker.subviews {
+            subview.frame = picker.bounds
+            if let button = subview as? UIButton {
+                button.setImage(nil, for: .normal)
+                button.setImage(nil, for: .selected)
+                button.backgroundColor = .clear
+            }
+        }
+    }
+
+    private func hidePickerDefaultImage() {
         for subview in picker.subviews {
             if let button = subview as? UIButton {
                 button.setImage(nil, for: .normal)
@@ -18,10 +39,19 @@ struct BroadcastPickerView: UIViewRepresentable {
                 button.backgroundColor = .clear
             }
         }
-        return picker
+    }
+}
+
+struct BroadcastPickerView: UIViewRepresentable {
+    let preferredExtension: String
+
+    func makeUIView(context: Context) -> FullAreaBroadcastPickerView {
+        let container = FullAreaBroadcastPickerView(frame: .zero)
+        container.picker.preferredExtension = preferredExtension
+        return container
     }
 
-    func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {
-        uiView.preferredExtension = preferredExtension
+    func updateUIView(_ uiView: FullAreaBroadcastPickerView, context: Context) {
+        uiView.picker.preferredExtension = preferredExtension
     }
 }

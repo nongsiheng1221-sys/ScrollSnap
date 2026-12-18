@@ -4,36 +4,42 @@ import UIKit
 import UserNotifications
 import AudioToolbox
 
-/// ReplayKit 录屏扩展：在 iOS 50MB 内存红线内低开销检测滚动并落盘关键帧
+/// ReplayKit 录屏扩展：极限低内存设计，防止触发 iOS 50MB Jetsam 强杀导致控制中心卡死
 final class SampleHandler: RPBroadcastSampleHandler {
 
-    private let ciContext = CIContext(options: [
-        .cacheIntermediates: false,
-        .priorityRequestLow: true
-    ])
+    private lazy var ciContext: CIContext = {
+        CIContext(options: [
+            .cacheIntermediates: false,
+            .priorityRequestLow: true
+        ])
+    }()
 
-    private var isProcessingFrame = false
+    private let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    private let frameLock = NSLock()
+
     private var lastCapturedTime: TimeInterval = 0
     private var savedFrameCount: Int = 0
     private var lastSignature: [UInt8]?
+    private var isActiveSession = false
 
-    /// 最小抓帧间隔（秒），保证快速滑动时帧间仍有充足重叠区
-    private let minFrameInterval: TimeInterval = 0.14
+    /// 最小抓帧间隔（秒）
+    private let minFrameInterval: TimeInterval = 0.16
     /// 画面变化阈值（0~255 平均像素差），适配深色模式聊天界面
     private let changeThreshold: Double = 2.5
     /// 单次会话最大抓帧数
     private let maxFramesPerSession: Int = 120
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
-        // 正式开始录屏时触发明确震动提示（系统标准震动 + Taptic Engine 强触感）
-        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
-        AudioServicesPlaySystemSound(1520)
-
-        AppGroupConfig.clearSessionFrames()
+        isActiveSession = true
         savedFrameCount = 0
         lastCapturedTime = 0
         lastSignature = nil
 
+        // 正式开始录屏时触发明确震动提示
+        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+        AudioServicesPlaySystemSound(1520)
+
+        AppGroupConfig.clearSessionFrames()
         AppGroupConfig.writeSessionStatus(
             CaptureSessionStatus(
                 isRecording: true,
@@ -53,6 +59,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func broadcastFinished() {
+        isActiveSession = false
+        lastSignature = nil
+        ciContext.clearCaches()
+
         // 停止录屏时给一次轻震动反馈
         AudioServicesPlaySystemSound(1519)
 
@@ -68,12 +78,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
-        guard sampleBufferType == .video else { return }
+        guard isActiveSession, sampleBufferType == .video else { return }
         guard savedFrameCount < maxFramesPerSession else { return }
 
         let now = CACurrentMediaTime()
         guard now - lastCapturedTime >= minFrameInterval else { return }
-        guard !isProcessingFrame else { return }
+
+        // 非阻塞加锁：若上一帧尚未落盘完毕，直接丢弃当前帧，绝不阻塞 ReplayKit 视频管线
+        guard frameLock.try() else { return }
+        defer { frameLock.unlock() }
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
@@ -88,17 +101,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
-        isProcessingFrame = true
         lastCapturedTime = now
         lastSignature = currentSig
 
         autoreleasepool {
-            savePixelBuffer(pixelBuffer, orientation: orientation)
+            savePixelBufferDirectly(pixelBuffer, orientation: orientation)
         }
-        isProcessingFrame = false
     }
 
-    // MARK: - 低内存指纹计算（不分配大内存）
+    // MARK: - 低内存指纹计算（零大内存分配）
 
     private func computeLumaSignature(from pixelBuffer: CVPixelBuffer) -> [UInt8]? {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
@@ -119,7 +130,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
             guard width > 0, height > 0 else { return nil }
 
             let ptr = baseAddress.assumingMemoryBound(to: UInt8.self)
-            // 采样中间 18%~80% 垂直区域，避开顶部状态栏/导航栏和底部输入栏
             let startY = Int(Double(height) * 0.18)
             let endY = Int(Double(height) * 0.80)
             let spanY = max(1, endY - startY)
@@ -177,9 +187,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
         return Double(total) / Double(a.count)
     }
 
-    // MARK: - 帧保存
+    // MARK: - 直接 JPEG 编码落盘（跳过 CGImage 与 UIImage 中间副本，峰值内存减半）
 
-    private func savePixelBuffer(_ pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) {
+    private func savePixelBufferDirectly(_ pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) {
         guard let dir = AppGroupConfig.framesDirectoryURL else { return }
 
         var ciImage = CIImage(cvPixelBuffer: pixelBuffer)
@@ -187,15 +197,27 @@ final class SampleHandler: RPBroadcastSampleHandler {
             ciImage = ciImage.oriented(orientation)
         }
 
-        let maxWidth: CGFloat = 1290.0
+        let maxWidth: CGFloat = 1170.0
         if ciImage.extent.width > maxWidth {
             let scale = maxWidth / ciImage.extent.width
             ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         }
 
-        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return }
-        let uiImage = UIImage(cgImage: cgImage)
-        guard let jpegData = uiImage.jpegData(compressionQuality: 0.88) else { return }
+        let jpegOptions: [CIImageRepresentationOption: Any] = [
+            kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.85
+        ]
+
+        guard let jpegData = ciContext.jpegRepresentation(
+            of: ciImage,
+            colorSpace: sRGBColorSpace,
+            options: jpegOptions
+        ) else {
+            ciContext.clearCaches()
+            return
+        }
+
+        // 每帧编码完立即释放 CoreImage 纹理缓存，防止持续录屏触发 50MB OOM
+        ciContext.clearCaches()
 
         savedFrameCount += 1
         let filename = String(format: "frame_%04d.jpg", savedFrameCount)
@@ -241,13 +263,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let request = UNNotificationRequest(
             identifier: "scrollsnap.capture.done",
             content: content,
-            trigger: UNTimeIntervalNotificationTrigger(timeInterval: 0.3, repeats: false)
+            trigger: UNTimeIntervalNotificationTrigger(timeInterval: 0.25, repeats: false)
         )
 
+        // 缩短等待上限至 0.35 秒，避免阻塞 replayd 回收扩展进程导致下次控制中心卡死
         let semaphore = DispatchSemaphore(value: 0)
         UNUserNotificationCenter.current().add(request) { _ in
             semaphore.signal()
         }
-        _ = semaphore.wait(timeout: .now() + 1.5)
+        _ = semaphore.wait(timeout: .now() + 0.35)
     }
 }
