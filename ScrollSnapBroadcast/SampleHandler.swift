@@ -2,6 +2,7 @@ import ReplayKit
 import CoreImage
 import UIKit
 import UserNotifications
+import AudioToolbox
 
 /// ReplayKit 录屏扩展：在 iOS 50MB 内存红线内低开销检测滚动并落盘关键帧
 final class SampleHandler: RPBroadcastSampleHandler {
@@ -16,14 +17,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var savedFrameCount: Int = 0
     private var lastSignature: [UInt8]?
 
-    /// 最小抓帧间隔（秒），兼顾慢速平滑滚动与内存安全
-    private let minFrameInterval: TimeInterval = 0.18
-    /// 画面变化阈值（0~255 平均像素差），调低至 3.5 避免慢滑漏帧
-    private let changeThreshold: Double = 3.5
-    /// 单次会话最大抓帧数（避免误开录屏占满存储）
-    private let maxFramesPerSession: Int = 80
+    /// 最小抓帧间隔（秒），保证快速滑动时帧间仍有充足重叠区
+    private let minFrameInterval: TimeInterval = 0.14
+    /// 画面变化阈值（0~255 平均像素差），适配深色模式聊天界面
+    private let changeThreshold: Double = 2.5
+    /// 单次会话最大抓帧数
+    private let maxFramesPerSession: Int = 120
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
+        // 正式开始录屏时触发明确震动提示（系统标准震动 + Taptic Engine 强触感）
+        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+        AudioServicesPlaySystemSound(1520)
+
         AppGroupConfig.clearSessionFrames()
         savedFrameCount = 0
         lastCapturedTime = 0
@@ -48,6 +53,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func broadcastFinished() {
+        // 停止录屏时给一次轻震动反馈
+        AudioServicesPlaySystemSound(1519)
+
         AppGroupConfig.writeSessionStatus(
             CaptureSessionStatus(
                 isRecording: false,
@@ -69,26 +77,21 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-        // 提取屏幕方向
         let orientation = extractCGImageOrientation(from: sampleBuffer)
 
-        // 先在极低开销下计算中心区域 16x24 灰度指纹，判断是否发生实质滚动
         guard let currentSig = computeLumaSignature(from: pixelBuffer) else { return }
 
         if let prevSig = lastSignature {
             let mad = meanAbsoluteDifference(prevSig, currentSig)
             if mad < changeThreshold {
-                // 画面基本静止，跳过保存
                 return
             }
         }
 
-        // 标记正在处理，防止队列堆积撑爆 50MB 内存
         isProcessingFrame = true
         lastCapturedTime = now
         lastSignature = currentSig
 
-        // 同步在 autoreleasepool 内完成单帧压缩落盘，避免跨线程持有 CVPixelBuffer 导致系统帧池耗尽
         autoreleasepool {
             savePixelBuffer(pixelBuffer, orientation: orientation)
         }
@@ -107,7 +110,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
 
-        // 优先处理 YUV BiPlanar（ReplayKit 默认格式，Plane 0 直接是亮度通道 Y）
         if pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
             pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
             guard let baseAddress = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return nil }
@@ -117,11 +119,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
             guard width > 0, height > 0 else { return nil }
 
             let ptr = baseAddress.assumingMemoryBound(to: UInt8.self)
-            // 只采样中间 15%~85% 垂直区域，避开顶部状态栏时钟跳动和底部指示条
-            let startY = Int(Double(height) * 0.15)
-            let endY = Int(Double(height) * 0.85)
+            // 采样中间 18%~80% 垂直区域，避开顶部状态栏/导航栏和底部输入栏
+            let startY = Int(Double(height) * 0.18)
+            let endY = Int(Double(height) * 0.80)
             let spanY = max(1, endY - startY)
-            // 避开最右侧 12% 滚动条
             let usableW = max(1, Int(Double(width) * 0.88))
 
             for r in 0..<gridRows {
@@ -135,7 +136,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
             return signature
         }
 
-        // 兼容 32BGRA 格式
         if pixelFormat == kCVPixelFormatType_32BGRA {
             guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
             let width = CVPixelBufferGetWidth(pixelBuffer)
@@ -144,8 +144,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
             guard width > 0, height > 0 else { return nil }
 
             let ptr = baseAddress.assumingMemoryBound(to: UInt8.self)
-            let startY = Int(Double(height) * 0.15)
-            let endY = Int(Double(height) * 0.85)
+            let startY = Int(Double(height) * 0.18)
+            let endY = Int(Double(height) * 0.80)
             let spanY = max(1, endY - startY)
             let usableW = max(1, Int(Double(width) * 0.88))
 
@@ -187,7 +187,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
             ciImage = ciImage.oriented(orientation)
         }
 
-        // 限制单边最大分辨率在 1290px 以内（iPhone Pro Max 竖屏宽度），兼顾清晰度与内存安全
         let maxWidth: CGFloat = 1290.0
         if ciImage.extent.width > maxWidth {
             let scale = maxWidth / ciImage.extent.width
@@ -232,7 +231,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             content.body = "自签时未正确分配 App Group，请使用 SideStore/AltStore 或打开 ScrollSnap 查看诊断。"
         } else if frameCount < 2 {
             content.title = "滚动截屏已结束"
-            content.body = "仅捕获 \(frameCount) 帧，请匀速向下滑动页面后再停止录屏。"
+            content.body = "仅捕获 \(frameCount) 帧，请匀速滑动页面后再停止录屏。"
         } else {
             content.title = "滚动截屏已完成（\(frameCount) 帧）"
             content.body = "点此立即打开 ScrollSnap 自动拼接长图"
@@ -245,7 +244,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
             trigger: UNTimeIntervalNotificationTrigger(timeInterval: 0.3, repeats: false)
         )
 
-        // 同步等待通知入队，防止 broadcastFinished 返回后扩展进程立刻被系统回收导致通知丢失
         let semaphore = DispatchSemaphore(value: 0)
         UNUserNotificationCenter.current().add(request) { _ in
             semaphore.signal()
