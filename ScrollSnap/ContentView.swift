@@ -21,6 +21,25 @@ struct ContentView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
+                    // 0. 共享容器诊断提示（仅当 App Group 异常时高亮提醒）
+                    if !AppGroupConfig.isContainerAvailable {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("未检测到共享容器（App Group）")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("自签工具可能移除了 App Group 权限，录屏帧无法传回主 App。请改用 SideStore / AltStore 并选择保留扩展。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                        .background(Color.orange.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                    }
+
                     // 1. 核心功能卡片：滚动录屏长截图（仿 Picsew）
                     VStack(alignment: .leading, spacing: 14) {
                         HStack {
@@ -30,7 +49,7 @@ struct ContentView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("滚动长截图（录屏模式）")
                                     .font(.headline)
-                                Text("开启录屏 → 切到目标 App 匀速下滑 → 停止录屏自动拼接")
+                                Text("开启录屏 → 切到目标 App 匀速下滑 → 停止录屏点通知自动拼接")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -150,13 +169,17 @@ struct ContentView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 12))
                     }
 
-                    // 5. 使用小贴士
+                    // 5. 使用小贴士与诊断信息
                     VStack(alignment: .leading, spacing: 6) {
                         Text("使用技巧")
                             .font(.subheadline.weight(.semibold))
                         Text("1. 也可以在 iPhone 控制中心长按「屏幕录制」图标，选择 ScrollSnap 直接开录。")
                         Text("2. 滚动页面时保持匀速慢滑（每次滑动留出约 20%~30% 重叠内容），拼接最精准。")
-                        Text("3. 滑到底部后点击状态栏红点/灵动岛停止录制，切回本 App 会自动开始拼接。")
+                        Text("3. 滑到底部后点击状态栏红点/灵动岛停止录制，点击弹出的横幅通知或切回本 App 会自动开始拼接。")
+                        Divider().padding(.vertical, 4)
+                        Text("共享组：\(AppGroupConfig.resolvedGroupID)（\(AppGroupConfig.isContainerAvailable ? "正常" : "不可用")）")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -176,6 +199,9 @@ struct ContentView: View {
                     checkPendingRecording(autoStitchIfFinished: true)
                 }
             }
+            .onReceive(NotificationCenter.default.publisher(for: .scrollSnapTriggerStitch)) { _ in
+                checkPendingRecording(autoStitchIfFinished: true, forceTrigger: true)
+            }
             .onChange(of: selectedPhotoItems) { newItems in
                 guard !newItems.isEmpty else { return }
                 loadAndStitchSelectedPhotos(items: newItems)
@@ -194,15 +220,24 @@ struct ContentView: View {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
-    private func checkPendingRecording(autoStitchIfFinished: Bool) {
+    private func checkPendingRecording(autoStitchIfFinished: Bool, forceTrigger: Bool = false) {
         let urls = AppGroupConfig.sortedFrameURLs()
         pendingFrameCount = urls.count
 
-        if autoStitchIfFinished,
-           !isStitching,
-           urls.count >= 2,
-           let status = AppGroupConfig.readSessionStatus(),
-           status.finished {
+        guard autoStitchIfFinished, !isStitching, urls.count >= 2 else { return }
+
+        if forceTrigger {
+            stitchRecordedFrames()
+            return
+        }
+
+        if let status = AppGroupConfig.readSessionStatus() {
+            let stale = (Date().timeIntervalSince1970 - status.updatedAt) > 2.0
+            if status.finished || !status.isRecording || stale {
+                stitchRecordedFrames()
+            }
+        } else {
+            // 状态文件缺失但已有 >= 2 帧，直接触发拼接兜底
             stitchRecordedFrames()
         }
     }

@@ -11,16 +11,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
         .priorityRequestLow: true
     ])
 
-    private let processingQueue = DispatchQueue(label: "com.personal.scrollsnap.capture", qos: .utility)
     private var isProcessingFrame = false
     private var lastCapturedTime: TimeInterval = 0
     private var savedFrameCount: Int = 0
     private var lastSignature: [UInt8]?
 
-    /// 最小抓帧间隔（秒），既避免漏帧又大幅降低内存与磁盘写入压力
-    private let minFrameInterval: TimeInterval = 0.22
-    /// 画面变化阈值（0~255 平均像素差），大于此值说明用户正在滚动页面
-    private let changeThreshold: Double = 6.0
+    /// 最小抓帧间隔（秒），兼顾慢速平滑滚动与内存安全
+    private let minFrameInterval: TimeInterval = 0.18
+    /// 画面变化阈值（0~255 平均像素差），调低至 3.5 避免慢滑漏帧
+    private let changeThreshold: Double = 3.5
     /// 单次会话最大抓帧数（避免误开录屏占满存储）
     private let maxFramesPerSession: Int = 80
 
@@ -122,7 +121,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             let startY = Int(Double(height) * 0.15)
             let endY = Int(Double(height) * 0.85)
             let spanY = max(1, endY - startY)
-            // 避开最右侧 10% 滚动条
+            // 避开最右侧 12% 滚动条
             let usableW = max(1, Int(Double(width) * 0.88))
 
             for r in 0..<gridRows {
@@ -227,17 +226,30 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     private func sendCompletionNotification(frameCount: Int) {
-        guard frameCount > 0 else { return }
         let content = UNMutableNotificationContent()
-        content.title = "滚动截屏已完成"
-        content.body = "已捕获 \(frameCount) 帧，点击打开 ScrollSnap 自动拼接长图"
+        if !AppGroupConfig.isContainerAvailable {
+            content.title = "滚动截屏未保存（共享容器异常）"
+            content.body = "自签时未正确分配 App Group，请使用 SideStore/AltStore 或打开 ScrollSnap 查看诊断。"
+        } else if frameCount < 2 {
+            content.title = "滚动截屏已结束"
+            content.body = "仅捕获 \(frameCount) 帧，请匀速向下滑动页面后再停止录屏。"
+        } else {
+            content.title = "滚动截屏已完成（\(frameCount) 帧）"
+            content.body = "点此立即打开 ScrollSnap 自动拼接长图"
+        }
         content.sound = .default
 
         let request = UNNotificationRequest(
             identifier: "scrollsnap.capture.done",
             content: content,
-            trigger: UNTimeIntervalNotificationTrigger(timeInterval: 0.5, repeats: false)
+            trigger: UNTimeIntervalNotificationTrigger(timeInterval: 0.3, repeats: false)
         )
-        UNUserNotificationCenter.current().add(request)
+
+        // 同步等待通知入队，防止 broadcastFinished 返回后扩展进程立刻被系统回收导致通知丢失
+        let semaphore = DispatchSemaphore(value: 0)
+        UNUserNotificationCenter.current().add(request) { _ in
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 1.5)
     }
 }
