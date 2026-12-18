@@ -228,13 +228,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let content = UNMutableNotificationContent()
         if !AppGroupConfig.isContainerAvailable {
             content.title = "滚动截屏未保存（共享容器异常）"
-            content.body = "自签时未正确分配 App Group，请使用 SideStore/AltStore 或打开 ScrollSnap 查看诊断。"
+            content.body = "自签时未正确分配 App Group，请使用 SideStore/AltStore 或打开「长截图」查看诊断。"
         } else if frameCount < 2 {
             content.title = "滚动截屏已结束"
             content.body = "仅捕获 \(frameCount) 帧，请匀速滑动页面后再停止录屏。"
         } else {
             content.title = "滚动截屏已完成（\(frameCount) 帧）"
-            content.body = "点此立即打开 ScrollSnap 自动拼接长图"
+            content.body = "点此立即打开「长截图」自动拼接长图"
         }
         content.sound = .default
 

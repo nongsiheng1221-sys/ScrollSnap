@@ -173,7 +173,7 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("使用技巧")
                             .font(.subheadline.weight(.semibold))
-                        Text("1. 也可以在 iPhone 控制中心长按「屏幕录制」图标，选择 ScrollSnap 直接开录。")
+                        Text("1. 也可以在 iPhone 控制中心长按「屏幕录制」图标，选择「长截图」直接开录。")
                         Text("2. 滚动页面时保持匀速慢滑（每次滑动留出约 20%~30% 重叠内容），拼接最精准。")
                         Text("3. 滑到底部后点击状态栏红点/灵动岛停止录制，点击弹出的横幅通知或切回本 App 会自动开始拼接。")
                         Divider().padding(.vertical, 4)
@@ -189,7 +189,7 @@ struct ContentView: View {
                 .padding()
             }
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("ScrollSnap 长截图")
+            .navigationTitle("长截图")
             .onAppear {
                 requestNotificationPermission()
                 checkPendingRecording(autoStitchIfFinished: true)
