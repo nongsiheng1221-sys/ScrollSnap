@@ -79,7 +79,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
-        guard isActiveSession, sampleBufferType == .video else { return }        guard savedFrameCount < maxFramesPerSession else { return }
+        guard isActiveSession, sampleBufferType == .video else { return }
+        guard savedFrameCount < maxFramesPerSession else { return }
 
         let now = CACurrentMediaTime()
         guard now - lastCapturedTime >= minFrameInterval else { return }
