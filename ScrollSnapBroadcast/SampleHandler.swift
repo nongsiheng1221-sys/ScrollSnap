@@ -5,6 +5,7 @@ import UserNotifications
 import AudioToolbox
 
 /// ReplayKit 录屏扩展：极限低内存设计，防止触发 iOS 50MB Jetsam 强杀导致控制中心卡死
+/// 已适配微信、QQ、Gemini、ChatGPT、Safari、小红书、知乎等高留白/细体文字/深浅色 App
 final class SampleHandler: RPBroadcastSampleHandler {
 
     private lazy var ciContext: CIContext = {
@@ -23,11 +24,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var isActiveSession = false
 
     /// 最小抓帧间隔（秒）
-    private let minFrameInterval: TimeInterval = 0.16
-    /// 画面变化阈值（0~255 平均像素差），适配深色模式聊天界面
-    private let changeThreshold: Double = 2.5
+    private let minFrameInterval: TimeInterval = 0.14
+    /// 画面变化阈值（0~255 平均像素差），适配 Gemini/ChatGPT 等大面积留白 + 细体文字场景
+    private let changeThreshold: Double = 1.15
     /// 单次会话最大抓帧数
-    private let maxFramesPerSession: Int = 120
+    private let maxFramesPerSession: Int = 180
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         isActiveSession = true
@@ -78,8 +79,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
-        guard isActiveSession, sampleBufferType == .video else { return }
-        guard savedFrameCount < maxFramesPerSession else { return }
+        guard isActiveSession, sampleBufferType == .video else { return }        guard savedFrameCount < maxFramesPerSession else { return }
 
         let now = CACurrentMediaTime()
         guard now - lastCapturedTime >= minFrameInterval else { return }
@@ -95,8 +95,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard let currentSig = computeLumaSignature(from: pixelBuffer) else { return }
 
         if let prevSig = lastSignature {
-            let mad = meanAbsoluteDifference(prevSig, currentSig)
-            if mad < changeThreshold {
+            if !hasMeaningfulScrollChange(prevSig, currentSig) {
                 return
             }
         }
@@ -109,14 +108,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
-    // MARK: - 低内存指纹计算（零大内存分配）
+    // MARK: - 低内存指纹计算（24x36 网格，零大内存分配，精准捕捉细体文字滚动）
 
     private func computeLumaSignature(from pixelBuffer: CVPixelBuffer) -> [UInt8]? {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
-        let gridCols = 16
-        let gridRows = 24
+        let gridCols = 24
+        let gridRows = 36
         var signature = [UInt8](repeating: 0, count: gridCols * gridRows)
 
         let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
@@ -130,16 +129,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
             guard width > 0, height > 0 else { return nil }
 
             let ptr = baseAddress.assumingMemoryBound(to: UInt8.self)
-            let startY = Int(Double(height) * 0.18)
-            let endY = Int(Double(height) * 0.80)
+            let startY = Int(Double(height) * 0.14)
+            let endY = Int(Double(height) * 0.84)
             let spanY = max(1, endY - startY)
+            let startX = Int(Double(width) * 0.03)
             let usableW = max(1, Int(Double(width) * 0.88))
 
             for r in 0..<gridRows {
                 let y = startY + (r * spanY) / gridRows
                 let rowOffset = y * bytesPerRow
                 for c in 0..<gridCols {
-                    let x = (c * usableW) / gridCols
+                    let x = startX + (c * usableW) / gridCols
                     signature[r * gridCols + c] = ptr[rowOffset + x]
                 }
             }
@@ -154,16 +154,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
             guard width > 0, height > 0 else { return nil }
 
             let ptr = baseAddress.assumingMemoryBound(to: UInt8.self)
-            let startY = Int(Double(height) * 0.18)
-            let endY = Int(Double(height) * 0.80)
+            let startY = Int(Double(height) * 0.14)
+            let endY = Int(Double(height) * 0.84)
             let spanY = max(1, endY - startY)
+            let startX = Int(Double(width) * 0.03)
             let usableW = max(1, Int(Double(width) * 0.88))
 
             for r in 0..<gridRows {
                 let y = startY + (r * spanY) / gridRows
                 let rowOffset = y * bytesPerRow
                 for c in 0..<gridCols {
-                    let x = (c * usableW) / gridCols
+                    let x = startX + (c * usableW) / gridCols
                     let px = rowOffset + x * 4
                     let b = Int(ptr[px])
                     let g = Int(ptr[px + 1])
@@ -178,13 +179,23 @@ final class SampleHandler: RPBroadcastSampleHandler {
         return nil
     }
 
-    private func meanAbsoluteDifference(_ a: [UInt8], _ b: [UInt8]) -> Double {
-        guard a.count == b.count, !a.isEmpty else { return 255.0 }
+    /// 双条件判定：平均亮度差达标，或者至少 3% 采样点发生明显跳变（>= 8），防止 Gemini/备忘录稀疏文本漏帧
+    private func hasMeaningfulScrollChange(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+        guard a.count == b.count, !a.isEmpty else { return true }
         var total = 0
+        var activeChangedPoints = 0
         for i in 0..<a.count {
-            total += abs(Int(a[i]) - Int(b[i]))
+            let d = abs(Int(a[i]) - Int(b[i]))
+            total += d
+            if d >= 8 {
+                activeChangedPoints += 1
+            }
         }
-        return Double(total) / Double(a.count)
+        let mad = Double(total) / Double(a.count)
+        if mad >= changeThreshold {
+            return true
+        }
+        return Double(activeChangedPoints) / Double(a.count) >= 0.03
     }
 
     // MARK: - 直接 JPEG 编码落盘（跳过 CGImage 与 UIImage 中间副本，峰值内存减半）
@@ -204,7 +215,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
 
         let jpegOptions: [CIImageRepresentationOption: Any] = [
-            kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.85
+            kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.88
         ]
 
         guard let jpegData = ciContext.jpegRepresentation(
